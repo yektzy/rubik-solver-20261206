@@ -137,6 +137,30 @@ function fromFacelets(s: string): Cubie | null {
   return c;
 }
 
+// Inverse of a cubie state (Kociemba's invert): the cubie at position i
+// moves back, with its twist negated; edge flips are their own inverse.
+// Solving the inverse cube and inverting the move sequence gives a valid
+// solution for the original cube — and two-phase searches a different tree
+// for it, so taking the shorter of the two is a free second sample.
+function invertCubie(c: Cubie): Cubie {
+  const cp = new Array(8); const co = new Array(8);
+  const ep = new Array(12); const eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[c.cp[i]] = i; co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[c.ep[i]] = i; eo[c.ep[i]] = c.eo[i]; }
+  return { cp, co, ep, eo };
+}
+// Inverse of a move sequence: reverse order, invert each move
+// (quarter <-> counter-quarter, half stays).
+function invertMoves(moves: number[]): number[] {
+  const out: number[] = [];
+  for (let i = moves.length - 1; i >= 0; i--) {
+    const m = moves[i];
+    const p = m % 3;
+    out.push((m / 3 | 0) * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1));
+  }
+  return out;
+}
+
 // ------------------------------------------------------------ coordinates
 // twist: co[0..6] base 3 (2187). flip: eo[0..10] base 2 (2048). slice: the
 // positions of the 4 E-slice edges among 12, colex-ranked (495); the solved
@@ -375,6 +399,45 @@ function buildPairPrune(permM: Uint16Array, s2M: Uint8Array): Int8Array {
   return d;
 }
 
+// Twist+slice and flip+slice pair tables for phase 1 (2187x495 and
+// 2048x495 states). Solved pair is (0, SLICE_SOLVED=494), index 494.
+function buildTSPPrune(twM: Uint16Array, slM: Uint16Array): Int8Array {
+  const N = N_TWIST * N_SLICE;
+  const d = new Int8Array(N).fill(-1);
+  const q = new Int32Array(N);
+  let head = 0, tail = 0;
+  d[SLICE_SOLVED] = 0;
+  q[tail++] = SLICE_SOLVED;
+  while (head < tail) {
+    const s = q[head++];
+    const tw = (s / N_SLICE) | 0, sl = s % N_SLICE;
+    const ds = d[s] + 1;
+    for (let m = 0; m < 18; m++) {
+      const ns = twM[tw * 18 + m] * N_SLICE + slM[sl * 18 + m];
+      if (d[ns] < 0) { d[ns] = ds; q[tail++] = ns; }
+    }
+  }
+  return d;
+}
+function buildFSPPrune(flM: Uint16Array, slM: Uint16Array): Int8Array {
+  const N = N_FLIP * N_SLICE;
+  const d = new Int8Array(N).fill(-1);
+  const q = new Int32Array(N);
+  let head = 0, tail = 0;
+  d[SLICE_SOLVED] = 0;
+  q[tail++] = SLICE_SOLVED;
+  while (head < tail) {
+    const s = q[head++];
+    const fl = (s / N_SLICE) | 0, sl = s % N_SLICE;
+    const ds = d[s] + 1;
+    for (let m = 0; m < 18; m++) {
+      const ns = flM[fl * 18 + m] * N_SLICE + slM[sl * 18 + m];
+      if (d[ns] < 0) { d[ns] = ds; q[tail++] = ns; }
+    }
+  }
+  return d;
+}
+
 // ------------------------------------------------------------- IDA* search
 // Move pruning: never repeat a face; of an opposite-face pair only one order
 // is tried (faces are ordered U R F D L B; opposite pairs are 0-3, 1-4, 2-5).
@@ -393,35 +456,48 @@ type Tables = {
   twP: Int8Array; flP: Int8Array; slP: Int8Array; tfP: Int8Array;
   cpM: Uint16Array; epM: Uint16Array; s2M: Uint8Array;
   cpP: Int8Array; epP: Int8Array; s2P: Int8Array; cpsP: Int8Array; epsP: Int8Array;
+  tsP: Int8Array; fsP: Int8Array;
 };
-// Phase-1 heuristic: max of the single coordinates and the twist+flip pair.
+// Phase-1 heuristic: max of the singles and the three pair tables
+// (twist+flip, twist+slice, flip+slice). A pair's BFS distance dominates
+// each single, and pairs prune far more of the prefix enumeration than
+// singles do — the enumeration tree is where most nodes used to go.
 function h1(T: Tables, tw: number, fl: number, sl: number): number {
-  const a = T.twP[tw], b = T.flP[fl], c = T.slP[sl];
-  const d = T.tfP[(tw << 11) | fl];
-  return a > b ? (a > c ? (a > d ? a : d) : (c > d ? c : d)) : (b > c ? (b > d ? b : d) : (c > d ? c : d));
-}
-// Phase-2 heuristic: max of the single coordinates and the two perm+slice pairs.
-function h2(T: Tables, cp: number, ep: number, s2: number): number {
-  let m = T.cpP[cp];
-  if (T.epP[ep] > m) m = T.epP[ep];
-  if (T.s2P[s2] > m) m = T.s2P[s2];
-  const c = T.cpsP[cp * 24 + s2];
-  if (c > m) m = c;
-  const e = T.epsP[ep * 24 + s2];
-  if (e > m) m = e;
+  let m = T.twP[tw];
+  if (T.flP[fl] > m) m = T.flP[fl];
+  if (T.slP[sl] > m) m = T.slP[sl];
+  const tf = T.tfP[(tw << 11) | fl];
+  if (tf > m) m = tf;
+  const ts = T.tsP[tw * 495 + sl];
+  if (ts > m) m = ts;
+  const fs = T.fsP[fl * 495 + sl];
+  if (fs > m) m = fs;
   return m;
+}
+// Phase-2 heuristic: the pair tables dominate the singles (a pair's BFS
+// distance is at least each single coordinate's distance), so the max of the
+// two pairs is the whole heuristic — three lookups saved per node.
+function h2(T: Tables, cp: number, ep: number, s2: number): number {
+  const c = T.cpsP[cp * 24 + s2];
+  const e = T.epsP[ep * 24 + s2];
+  return c > e ? c : e;
 }
 
 let NODES = 0;
 let NODE_LIMIT = 0;
+let NEXT_BOUND = 0;
 
-// Phase 2: first solution of length <= bound (minimal bound found by caller).
+// Phase 2: IDA* with textbook next-bound jumping. A failed search at bound b
+// records the smallest f-value (depth + h) that exceeded b, and the caller
+// retries at that bound instead of b+1, so the tree is not re-explored at
+// every intermediate bound the heuristic skips over.
 function searchP2(T: Tables, cp: number, ep: number, s2: number, depth: number, bound: number, prev: number, path: number[]): number[] | null {
   NODES++;
   if (NODES > NODE_LIMIT) return null;
   const h = h2(T, cp, ep, s2);
   if (h === 0) return path.slice();
-  if (depth + h > bound) return null;
+  const f = depth + h;
+  if (f > bound) { if (f < NEXT_BOUND) NEXT_BOUND = f; return null; }
   if (depth === bound) return null;
   for (let k = 0; k < 10; k++) {
     const m = P2_MOVES[k];
@@ -434,90 +510,115 @@ function searchP2(T: Tables, cp: number, ep: number, s2: number, depth: number, 
   return null;
 }
 
-// Phase-1 prefixes of length exactly `bound`, up to K of them, in DFS order.
-// (Yielding only exact-length prefixes keeps deeper bounds from re-yielding
-// the shorter ones, so each bound contributes fresh prefixes.)
-function* dfsP1Exact(T: Tables, tw: number, fl: number, sl: number, depth: number, bound: number, prev: number, path: number[]): Generator<number[]> {
-  NODES++;
-  if (NODES > NODE_LIMIT) return;
-  const h = h1(T, tw, fl, sl);
-  if (h === 0 && depth === bound) { yield path.slice(); return; }
-  if (depth + h > bound) return;
-  if (depth === bound) return;
-  for (let m = 0; m < 18; m++) {
-    if (!moveAllowed(m, prev)) continue;
-    path.push(m);
-    yield* dfsP1Exact(T, T.twM[tw * 18 + m], T.flM[fl * 18 + m], T.slM[sl * 18 + m], depth + 1, bound, m, path);
-    path.pop();
-    if (NODES > NODE_LIMIT) return;
+// Run phase 2 on one G1 state, searching bounds from lo up to cap (jumping
+// to the next recorded bound on failure). Returns the phase-2 moves or null.
+function runP2(T: Tables, cp: number, ep: number, s2: number, lo: number, cap: number): number[] | null {
+  let b = lo;
+  while (b <= cap) {
+    NEXT_BOUND = Infinity;
+    const r = searchP2(T, cp, ep, s2, 0, b, -1, []);
+    if (r !== null || NODES > NODE_LIMIT) return r;
+    if (NEXT_BOUND === Infinity || NEXT_BOUND > cap) return null;
+    b = NEXT_BOUND;
   }
+  return null;
 }
 
-function collectPrefixes(T: Tables, tw0: number, fl0: number, sl0: number, bound: number, k: number): number[][] {
+type Prefix = { moves: number[]; cp: number; ep: number; s2: number; lo: number };
+
+// One DFS over phase 1 that collects G1 prefixes of every length up to
+// maxDepth, capped per length. A single walk replaces one enumeration per
+// bound, and collecting more prefixes inside the same walk is nearly free,
+// so the phase-2 ranking below has far more candidates to pick from.
+function collectPrefixes(T: Tables, tw0: number, fl0: number, sl0: number, maxDepth: number, perLenCap: number): number[][] {
+  // Prefixes are stored per (length, first-move face): a plain DFS-order cap
+  // fills up with prefixes that share their first moves, so their phase-2
+  // states are correlated and the best of them is worse than a spread sample.
+  // Per-face quotas cost nothing extra (same single walk) but keep the pool
+  // spread across all six faces.
+  const byLen: number[][][][] = [];
+  let collected = 0;
+  const dfs = (tw: number, fl: number, sl: number, depth: number, prev: number, path: number[]): void => {
+    NODES++;
+    if (NODES > NODE_LIMIT || collected >= 2500) return;
+    const h = h1(T, tw, fl, sl);
+    if (h === 0) {
+      const faces = (byLen[depth] ?? (byLen[depth] = []));
+      const f = faceOf(path[0]);
+      const list = (faces[f] ?? (faces[f] = []));
+      if (list.length < perLenCap) { list.push(path.slice()); collected++; }
+    }
+    if (depth + h > maxDepth || depth === maxDepth) return;
+    for (let m = 0; m < 18; m++) {
+      if (!moveAllowed(m, prev)) continue;
+      path.push(m);
+      dfs(T.twM[tw * 18 + m], T.flM[fl * 18 + m], T.slM[sl * 18 + m], depth + 1, m, path);
+      path.pop();
+      if (NODES > NODE_LIMIT) return;
+    }
+  };
+  dfs(tw0, fl0, sl0, 0, -1, []);
   const out: number[][] = [];
-  for (const sol of dfsP1Exact(T, tw0, fl0, sl0, 0, bound, -1, [])) {
-    out.push(sol);
-    if (out.length >= k || NODES > NODE_LIMIT) break;
-  }
+  for (const faces of byLen) if (faces) for (const list of faces) if (list) out.push(...list);
   return out;
 }
 
 // Solve one cube. Returns move numbers, or null (should not happen).
 // Node budget is shared by every search this cube runs, so the whole solve
 // is a deterministic function of the input: no clock, no randomness.
-// Policy: the shortest phase-1 prefixes do NOT give the shortest totals —
-// their phase 2 runs long. So prefixes are tried at several phase-1 depths
-// (minimal, +1, +2, +3), a few per depth, each with phase 2 capped by a
-// total target (21 moves first). Only if nothing reaches the target is it
-// raised, so the cube still gets a solving answer rather than none.
+// Policy: enumerate many phase-1 prefixes in one walk, rank them by their
+// lower bound (prefix length + phase-2 heuristic), and run phase 2 on the
+// most promising first, tightening the cap as better totals are found. Only
+// if nothing is found at all is the target raised, so the cube still gets a
+// solving answer rather than none.
 function solveCube(T: Tables, cube: Cubie, nodeBudget: number): number[] | null {
   const tw0 = twistOf(cube), fl0 = flipOf(cube), sl0 = sliceOf(cube);
   const h0 = h1(T, tw0, fl0, sl0);
   let best: number[] | null = null;
   NODES = 0;
+  // Collection gets its own sub-budget: without it a deep enumeration can
+  // eat the whole node budget and leave nothing for phase 2 (that starved
+  // one cube entirely in v3). Phase 2 keeps the remaining 60%.
+  NODE_LIMIT = Math.floor(nodeBudget * 0.4);
+  // Walk the phase-1 depth upward until enough prefixes exist: the
+  // heuristic underestimates the true phase-1 depth by several moves, so a
+  // fixed h0+3 is too shallow for some cubes (zero prefixes) while deeper
+  // walks are wasted on others. Shallow empty walks are cheap (tens of
+  // thousands of nodes), deep ones only run when needed.
+  let raw: number[][] = [];
+  for (const extra of [3, 6]) {
+    raw = collectPrefixes(T, tw0, fl0, sl0, Math.min(h0 + extra, 13), 150);
+    if (raw.length >= 200 || NODES > NODE_LIMIT) break;
+  }
   NODE_LIMIT = nodeBudget;
-  const tryPrefix = (p1: number[], target: number): void => {
-    const cap = best === null ? target - p1.length : best.length - p1.length - 1;
-    if (cap < 0) return;
+  const ranked: Prefix[] = [];
+  for (const p1 of raw) {
     const g1 = { cp: cube.cp.slice(), co: cube.co.slice(), ep: cube.ep.slice(), eo: cube.eo.slice() };
     for (const m of p1) applyMove(g1, m);
     const cp0 = cpOf(g1), ep0 = epUDOf(g1), s20 = slice2Of(g1);
-    const lo = h2(T, cp0, ep0, s20);
-    let p2: number[] | null = null;
-    for (let b = lo; b <= cap; b++) {
-      p2 = searchP2(T, cp0, ep0, s20, 0, b, -1, []);
-      if (p2 !== null || NODES > NODE_LIMIT) break;
-    }
-    if (p2 !== null) {
-      const total = p1.concat(p2);
-      if (best === null || total.length < best.length) best = total;
-    }
-  };
-  // One pass: walk phase-1 bounds upward from `start`; at each bound that
-  // yields prefixes, try up to k of them with phase 2 capped so the total
-  // stays within `target`. Stops after `maxProductive` productive bounds,
-  // or once the total is good (<=19), or the node budget runs out. Records
-  // the first productive bound (b1) for later passes.
-  let b1 = -1;
-  const pass = (target: number, start: number, k: number, maxProductive: number): void => {
-    let productive = 0;
-    for (let bound = start; bound <= start + 6 && productive < maxProductive; bound++) {
-      if (bound > 13 || NODES > NODE_LIMIT) break;
-      const prefs = collectPrefixes(T, tw0, fl0, sl0, bound, k);
-      if (prefs.length === 0) continue;
-      if (b1 < 0) b1 = bound;
-      productive++;
-      for (const p1 of prefs) tryPrefix(p1, target);
-      if (best !== null && best.length <= 19) return;
+    ranked.push({ moves: p1, cp: cp0, ep: ep0, s2: s20, lo: h2(T, cp0, ep0, s20) });
+  }
+  // V8's sort is stable, so equal keys keep collection order: deterministic.
+  ranked.sort((a, b) => (a.moves.length + a.lo) - (b.moves.length + b.lo) || a.lo - b.lo);
+  const tryRanked = (target: number): void => {
+    for (const p of ranked) {
+      if (NODES > NODE_LIMIT) return;
+      const lb = p.moves.length + p.lo;
+      if (best !== null ? lb >= best.length : lb > target) continue;
+      const cap = (best === null ? target : best.length - 1) - p.moves.length;
+      if (cap < p.lo) continue;
+      const p2 = runP2(T, p.cp, p.ep, p.s2, p.lo, cap);
+      if (p2 !== null) {
+        const total = p.moves.concat(p2);
+        if (best === null || total.length < best.length) best = total;
+      }
     }
   };
-  pass(21, h0, 200, 3);
-  // If the 21 target found nothing, raise it: the cube's best total may
-  // simply be longer (22-23), and a solving answer beats none.
-  if (best === null && b1 >= 0 && NODES <= NODE_LIMIT) pass(23, b1, 200, 2);
-  if (best === null && b1 >= 0 && NODES <= NODE_LIMIT) pass(30, b1, 200, 2);
+  tryRanked(21);
+  if (best === null && NODES <= NODE_LIMIT) tryRanked(30);
   return best;
 }
+
 
 // ------------------------------------------------------------------- main
 const T: Tables = {
@@ -525,6 +626,7 @@ const T: Tables = {
   twP: new Int8Array(0), flP: new Int8Array(0), slP: new Int8Array(0), tfP: new Int8Array(0),
   cpM: buildCpMove(), epM: buildEpMove(), s2M: buildSlice2Move(),
   cpP: new Int8Array(0), epP: new Int8Array(0), s2P: new Int8Array(0), cpsP: new Int8Array(0), epsP: new Int8Array(0),
+  tsP: new Int8Array(0), fsP: new Int8Array(0),
 };
 T.twP = buildPrune(T.twM, N_TWIST, 18, 0);
 T.flP = buildPrune(T.flM, N_FLIP, 18, 0);
@@ -535,14 +637,27 @@ T.epP = buildPrune(T.epM, N_EPUD, 10, 0);
 T.s2P = buildPrune(T.s2M, N_SLICE2, 10, 0);
 T.cpsP = buildPairPrune(T.cpM, T.s2M);
 T.epsP = buildPairPrune(T.epM, T.s2M);
+T.tsP = buildTSPPrune(T.twM, T.slM);
+T.fsP = buildFSPPrune(T.flM, T.slM);
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const NODE_BUDGET = 60000000;
+const NODE_BUDGET = 80000000;
 for (const id of readdirSync(I).sort()) {
   const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(T, cube, NODE_BUDGET);
+  let moves = solveCube(T, cube, NODE_BUDGET);
+  // The inverse cube is a second, differently-shaped sample: only worth
+  // running when the forward solve is not already short (<=20 moves the
+  // inverse has never beaten on the practice set, and skipping it saves
+  // roughly 40% of the runtime).
+  if (moves === null || moves.length >= 21) {
+    const inv = solveCube(T, invertCubie(cube), NODE_BUDGET);
+    if (inv !== null) {
+      const invMoves = invertMoves(inv);
+      if (moves === null || invMoves.length < moves.length) moves = invMoves;
+    }
+  }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(moveName).join(' ') + '\n');
 }

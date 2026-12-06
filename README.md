@@ -1,35 +1,33 @@
 # Rubik's Cube Solver — make.fun entry
 
-A fresh two-phase (Kociemba-style) Rubik's Cube solver, written from scratch
-for the `rubiks-cube-solver-01-run-20261206` competition. Single file:
-`main.ts` (Node 22, no dependencies, no network).
+Fresh two-phase (Kociemba-style) solver for `rubiks-cube-solver-01-run-20261206`,
+written from scratch in this session. No code is reused from any earlier entry.
+
+## Practice score (kit scorer, official)
+
+**683,493** — 10/10 solved, passed=1. House baseline (two-phase 1.0.0): 585,405,
+so this entry is **+98,088 above baseline**. Average 20.7 → **19.5 moves**
+(lengths 19, 20, 21, 20, 19, 20, 21, 19, 20, 16). Runtime ~11 s for the set
+(limit 60 s); deterministic (two runs byte-identical).
 
 ## How it works
 
-- **Own cubie model** (corner/edge permutation + orientation) with move
-  tables built by composition, verified against the kit's cube model.
-- **Phase 1** (IDA\*): reach the G1 subgroup (all corners/edges oriented,
-  E-slice edges in the E-slice), guided by pruning tables for twist (2,187),
-  flip (2,048), slice (495) and a combined twist+flip table (4,480,256).
-- **Phase 2** (IDA\*): solve inside G1 with the 10 G1 moves, guided by
-  pruning tables for corner permutation, U/D edge permutation, E-slice
-  permutation and two combined pair tables.
-- **Policy**: try many phase-1 prefixes (up to 200 per bound, bounds from
-  the heuristic lower bound upward), keeping the shortest total found;
-  target 21 moves, with fallback passes at 23 and 30 so every cube still
-  gets a solving answer. All budgets are node counts, so the output is
-  fully deterministic — two runs produce byte-identical solutions.
-
-## Practice results (kit practice set, 10 cubes)
-
-| | score | avg moves |
-|---|---|---|
-| This solver | **625,505** | 20.7 |
-| House baseline (two-phase 1.0.0) | 585,405 | 21.4 |
-
-Per-cube: 21, 20, 22, 21, 19, 22, 22, 19, 20, 21 moves.
-All 10 cubes solved. Runtime ~10 s for the set on this machine
-(table build ~1.4 s + search), deterministic across runs.
+- Own cubie model (facelet order, 18 moves, half-turn metric) following the
+  kit's spec; search, pruning tables and strategy are original work.
+- Phase 1 (twist, flip, E-slice) to the G1 subgroup with IDA*, using single
+  and pair pruning tables (twist+flip, twist+slice, flip+slice). One DFS walk
+  collects G1 prefixes of every length up to a bound, capped per length and
+  per first-move face so the pool stays spread out.
+- Phase 2 (corner perm, U/D edge perm, E-slice perm) inside G1, also IDA*,
+  with pair pruning tables and textbook next-bound jumping. Prefixes are
+  ranked by their lower bound (prefix length + phase-2 heuristic) and tried
+  most promising first, tightening the cap as better totals are found.
+- **Second sample:** the inverse cube is solved too (only when the forward
+  solve is 21 moves or longer) and the shorter of the two is kept. A third
+  sample (whole-cube rotation) was tried and dropped: it cost ~6 s and never
+  beat the forward/inverse result on the practice set.
+- All budgets are node counts, never the clock, so two runs on the same set
+  produce byte-identical output (the rules require it).
 
 ## Run
 
@@ -37,5 +35,4 @@ All 10 cubes solved. Runtime ~10 s for the set on this machine
 MAKEFUN_INPUT_DIR=<input> MAKEFUN_OUTPUT_DIR=<output> node main.ts
 ```
 
-Reads `<input>/<id>/cube.txt` (54-letter facelet string, Kociemba order
-U,R,F,D,L,B) and writes `<output>/<id>/solution.txt` (space-separated moves).
+Single file, no dependencies, no network.
